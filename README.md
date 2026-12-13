@@ -6,13 +6,13 @@
 
 A token launch radar: a dashboard that ranks the protocols whose token does not exist yet by what that token would be worth if it launched at the snapshot's record - and shows, for each one, the concrete steps to farm it before it does.
 
-## The model (comps-2)
+## The model (comps-3)
 
 No hand-picked multiples and no hardcoded names. The snapshot itself contains the market's answer for protocols that already launched: market cap / TVL. The model
 
 1. reads that ratio off every launched protocol in the snapshot with a real market cap (128 of them on the 2026-11-14 snapshot),
-2. takes the **median per category**, trusted only when a category has at least 5 launched peers - otherwise the **global median (x0.214)** applies,
-3. caps every multiple at **x3.0** so one absurd peer cannot price a category,
+2. takes the **median per category** (each peer ratio capped at x3.0 first); a category with at least 5 launched peers earns its own median whole, a thinner category is **blended geometrically toward the global median (x0.214)**, its own weight growing with its peer count (one peer in five earns 20% weight), and a category with no launched peers takes the **global median**,
+3. caps every multiple at **x3.0** — peer ratios are capped before the median too, so one absurd peer (one snapshot category has a single peer at x400) cannot price a category,
 4. adjusts each protocol by its own record: 7-day TVL growth (clamped to -60%..+120%, weight 0.5), maturity (how long it has run with no token, full credit at 3 years, unknown listing dates scored at 1 year), and reach (+2% per extra chain, up to 5).
 
 `implied = TVL x category multiple x growth x maturity x reach`, reproducible from the snapshot alone. The board ranks **every clean pre-token candidate** (the same cleanliness the snapshot's watchlist applies: no versioned pools, no wrapped / staked / bridged products, no exchange house brands) - 198 protocols on this snapshot, the 40-protocol watchlist included. Protocols whose record carries a token symbol or a CoinGecko id already have a token and are never ranked; the largest of them are shown on the dashboard's calibration view with the multiple the market actually pays.

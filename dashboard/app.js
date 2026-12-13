@@ -64,8 +64,10 @@
       '</div>' +
       '<section class="model"><h2>How the implied value is set<span class="tag">model ' + esc(DATA.model_version) + '</span></h2>' +
         '<ol>' +
-          '<li><strong>Comps base.</strong> A category with at least ' + C.min_category_sample + ' launched peers is priced at its own median mcap/TVL; ' +
-          'any other category falls back to the global median ' + mult(DATA.global_median) + '. No multiple passes ' + mult(C.multiple_cap) + '.</li>' +
+          '<li><strong>Comps base.</strong> Each category is priced at the median mcap/TVL of its launched peers; ' +
+          'peer ratios above ' + mult(C.multiple_cap) + ' are capped before the median, so one absurd peer cannot price a category. ' +
+          'A category with at least ' + C.min_category_sample + ' peers earns its own median whole; below that it is blended geometrically toward the global median ' +
+          mult(DATA.global_median) + ', its own weight growing with its peer count. A category with no launched peers takes the global median. No multiple passes ' + mult(C.multiple_cap) + '.</li>' +
           '<li><strong>Growth.</strong> The 7-day TVL change, clamped to ' + C.growth_floor + '%..+' + C.growth_cap + '%, moves the value by half its size.</li>' +
           '<li><strong>Maturity.</strong> A protocol earns the full comps value after ' + (C.maturity_days / 365) + ' years with no token; ' +
           'a new one keeps ' + Math.round(C.maturity_floor * 100) + '%. Unknown listing dates are scored at ' + (C.unknown_age_days / 365) + ' year.</li>' +
@@ -144,7 +146,9 @@
         '<td class="num hide-s">' + mult(r.base_multiple) +
           (r.multiple_source === 'category'
             ? '<span class="badge cat">n=' + r.category_sample + '</span>'
-            : '<span class="badge glob">global</span>') + '</td>' +
+            : r.multiple_source === 'blended'
+              ? '<span class="badge blend">blend n=' + r.category_sample + '</span>'
+              : '<span class="badge glob">global</span>') + '</td>' +
         '<td class="implied">' + usd(r.implied_value_usd) + '<div class="bar"><i style="width:' + w + '%"></i></div></td>' +
       '</tr>';
     }).join('');
@@ -185,7 +189,9 @@
       factor('TVL', usd(r.tvl_usd), 'Locked in the protocol on the snapshot date, ' + esc(DATA.as_of) + '.') +
       factor('Category multiple', mult(r.base_multiple), r.multiple_source === 'category'
         ? 'Median mcap/TVL of the ' + r.category_sample + ' launched ' + esc(r.category || '') + ' peers in this snapshot.'
-        : 'Too few launched peers in this category (' + r.category_sample + '), so the global median applies.') +
+        : r.multiple_source === 'blended'
+          ? 'Only ' + r.category_sample + ' launched ' + esc(r.category || '') + ' peer' + (r.category_sample === 1 ? '' : 's') + ' in this snapshot, so the category median is blended geometrically toward the global median at ' + Math.round((r.blend_weight || 0) * 100) + '% weight.'
+          : 'No launched ' + esc(r.category || '') + ' peer in this snapshot, so the global median applies.') +
       factor('Growth factor', 'x' + r.growth_multiplier.toFixed(3), 'From the 7-day TVL change of ' + (r.change_7d == null ? 'n/a (scored as 0%)' : (r.change_7d > 0 ? '+' : '') + r.change_7d.toFixed(1) + '%') + ', clamped and halved.') +
       factor('Maturity factor', 'x' + r.maturity_multiplier.toFixed(3), 'Running with no token for ' + ageLabel(r.age_days) + (r.age_days == null ? ' (listing date unknown, scored at ' + (C.unknown_age_days / 365) + ' year)' : '') + '.') +
       factor('Reach factor', 'x' + r.chain_multiplier.toFixed(3), r.chains.length + ' chain' + (r.chains.length === 1 ? '' : 's') + ' at +' + Math.round(C.chain_bonus * 100) + '% per extra chain.') +
@@ -199,7 +205,7 @@
       return '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.sample + '</td>' +
         '<td class="num">' + (c.median_multiple == null ? '-' : mult(c.median_multiple)) + '</td>' +
         '<td class="num">' + mult(c.applied_multiple) + '</td>' +
-        '<td>' + (c.source === 'category' ? '<span class="badge cat">category</span>' : '<span class="badge glob">global fallback</span>') + '</td></tr>';
+        '<td>' + (c.source === 'category' ? '<span class="badge cat">category</span>' : c.source === 'blended' ? '<span class="badge blend">blended ' + Math.round((c.blend_weight || 0) * 100) + '%</span>' : '<span class="badge glob">global fallback</span>') + '</td></tr>';
     }).join('');
     var liveRows = DATA.live.map(function (p) {
       return '<tr><td class="name">' + esc(p.name) + '<span class="sub">' + esc(p.category || '') + '</span></td>' +
@@ -210,9 +216,10 @@
       '<button aria-selected="true">Calibration</button></nav>' +
     '<section class="calib"><h3>Where the multiples come from</h3>' +
       '<p>Every multiple on the board is read off this snapshot: the ' + DATA.tokenised_count + ' protocols that already ' +
-      'trade a token, grouped by category. A category median is used only at ' + C.min_category_sample + ' or more launched peers; ' +
-      'below that the category\'s own median is noise (one snapshot category has a single peer at x400), so the global median ' +
-      mult(DATA.global_median) + ' applies instead, and every multiple is capped at ' + mult(C.multiple_cap) + '. Protocols whose record ' +
+      'trade a token, grouped by category. Peer ratios are capped at ' + mult(C.multiple_cap) + ' before any median is taken ' +
+      '(one snapshot category has a single peer at x400). A category median is used whole only at ' + C.min_category_sample + ' or more launched peers; ' +
+      'below that the category is blended geometrically toward the global median ' + mult(DATA.global_median) + ', its own weight growing with its peer count, ' +
+      'and a category with no launched peer takes the global median. Every multiple is capped at ' + mult(C.multiple_cap) + '. Protocols whose record ' +
       'carries a token symbol or a CoinGecko id already have a token - they calibrate the model, they are never ranked by it.</p>' +
       '<table><thead><tr><th>Category</th><th>Launched peers</th><th>Median mcap/TVL</th><th>Applied</th><th>Source</th></tr></thead><tbody>' + catRows + '</tbody></table>' +
       '<h3 style="margin-top:22px">The largest launched protocols, at the market\'s own prices</h3>' +

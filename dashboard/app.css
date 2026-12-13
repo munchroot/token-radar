@@ -81,6 +81,7 @@ h1 { font-size: 34px; line-height: 1.1; margin: 8px 0 6px; font-weight: 750; let
 .badge.watch { color: #14100a; background: var(--amber); }
 .badge.cat { color: var(--signal); border: 1px solid var(--signal-dim); }
 .badge.glob { color: var(--dim); border: 1px solid var(--line); }
+.badge.blend { color: var(--amber); border: 1px solid var(--amber); }
 td.implied { font-family: var(--mono); font-weight: 700; color: var(--signal); }
 .bar { height: 5px; border-radius: 3px; background: var(--panel-2); margin-top: 5px; min-width: 90px; }
 .bar i { display: block; height: 100%; border-radius: 3px; background: linear-gradient(90deg, var(--signal-dim), var(--signal)); }

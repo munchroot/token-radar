@@ -1,12 +1,18 @@
-// Token launch radar, model v2 ("comps-calibrated").
+// Token launch radar, model v3 ("comps-calibrated").
 //
 // The idea: a pre-token protocol's implied launch value should not come from a single
 // hand-picked multiple. The sealed snapshot already contains the market's own answer
 // for protocols that did launch: their market cap divided by their TVL. This model
 // reads those ratios off the snapshot's tokenised protocols, takes the median per
 // category, and applies that category median to the pre-token protocols in the same
-// category. Categories with too few launched peers fall back to the global median,
-// and every multiple is capped, so one absurd peer can never price a whole category.
+// category. A peer ratio above the cap is not credible pricing evidence, so ratios
+// are capped at MULTIPLE_CAP before any median is taken (one snapshot category has
+// a single peer at x400). Categories with too few launched peers are not thrown
+// back to the global median wholesale: they are blended geometrically toward it,
+// with the category's weight growing linearly with its peer count (one peer in
+// five earns 20% weight, five peers earn the whole median), because multiples are
+// ratios and one extreme peer must never drag a whole category. Every applied
+// multiple is capped, so no blend can price a protocol past the cap either.
 //
 // On top of the comps base, three adjustments, all from the protocol's own record:
 //   growth    - the 7-day TVL change, clamped, moves the value by at most -30%/+60%;
@@ -41,7 +47,7 @@ export interface Snapshot {
 }
 
 /** The model's version label: the dashboard names it and the board rows carry it. */
-export const MODEL_VERSION = 'comps-2';
+export const MODEL_VERSION = 'comps-3';
 
 /** A category needs at least this many launched peers before its own median is trusted. */
 export const MIN_CATEGORY_SAMPLE = 5;
@@ -67,10 +73,13 @@ export const CHAIN_BONUS_STEPS = 5;
 export interface CategoryComp {
   category: string;
   sample: number;
+  /** The median of the category's launched peers' mcap/TVL ratios, each capped first. */
   median_multiple: number | null;
-  /** The multiple actually applied: the category median, or the global fallback. */
+  /** The multiple actually applied: the category median, a blend of it with the global median, or the global fallback. */
   applied_multiple: number;
-  source: 'category' | 'global';
+  source: 'category' | 'blended' | 'global';
+  /** The category median's weight in the blend (sample / MIN_CATEGORY_SAMPLE), or null when no blend applies. */
+  blend_weight: number | null;
 }
 
 /** The whole calibration read off one snapshot: a global median plus per-category comps. */
@@ -103,7 +112,8 @@ export interface BoardRow {
   model_version: string;
   model: {
     base_multiple: number;
-    multiple_source: 'category' | 'global';
+    multiple_source: 'category' | 'blended' | 'global';
+    blend_weight: number | null;
     category_sample: number;
     growth_pct: number;
     growth_multiplier: number;
@@ -125,7 +135,8 @@ export interface RadarRow {
   age_days: number | null;
   implied_value_usd: number;
   base_multiple: number;
-  multiple_source: 'category' | 'global';
+  multiple_source: 'category' | 'blended' | 'global';
+  blend_weight: number | null;
   category_sample: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -239,15 +250,20 @@ export function isRankable(p: SnapshotProtocol): boolean {
 /**
  * Read the calibration off the snapshot: every protocol with a real market cap
  * (mcap > 0; zero and the one negative record carry no pricing information) gives
- * one mcap/TVL ratio. The global median is the fallback; a category median is
- * trusted only at MIN_CATEGORY_SAMPLE peers or more.
+ * one mcap/TVL ratio, capped at MULTIPLE_CAP first so one absurd peer (the
+ * snapshot has a single peer at x400) cannot price a whole category. The global
+ * median is the fallback; a category median is trusted whole at
+ * MIN_CATEGORY_SAMPLE peers or more. Below that, the category is blended
+ * geometrically toward the global median, its weight growing linearly with its
+ * peer count (sample / MIN_CATEGORY_SAMPLE), because multiples are ratios and a
+ * geometric blend keeps one extreme peer from dragging the category.
  */
 export function calibrate(snapshot: Snapshot): Calibration {
   const ratios: number[] = [];
   const byCat = new Map<string, number[]>();
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
-    const ratio = p.mcap_usd / p.tvl_usd;
+    const ratio = Math.min(p.mcap_usd / p.tvl_usd, MULTIPLE_CAP);
     ratios.push(ratio);
     const key = p.category ?? 'Uncategorised';
     const list = byCat.get(key);
@@ -258,13 +274,35 @@ export function calibrate(snapshot: Snapshot): Calibration {
   const categories: CategoryComp[] = [...byCat.entries()]
     .map(([category, list]) => {
       const med = median(list);
-      const trusted = list.length >= MIN_CATEGORY_SAMPLE;
+      if (list.length >= MIN_CATEGORY_SAMPLE) {
+        return {
+          category,
+          sample: list.length,
+          median_multiple: round4(med),
+          applied_multiple: round4(Math.min(med, MULTIPLE_CAP)),
+          source: 'category' as const,
+          blend_weight: null,
+        };
+      }
+      if (globalMedian > 0 && med > 0) {
+        const w = list.length / MIN_CATEGORY_SAMPLE;
+        const blended = Math.exp(w * Math.log(med) + (1 - w) * Math.log(globalMedian));
+        return {
+          category,
+          sample: list.length,
+          median_multiple: round4(med),
+          applied_multiple: round4(Math.min(blended, MULTIPLE_CAP)),
+          source: 'blended' as const,
+          blend_weight: round4(w),
+        };
+      }
       return {
         category,
         sample: list.length,
         median_multiple: round4(med),
-        applied_multiple: round4(Math.min(trusted ? med : globalMedian, MULTIPLE_CAP)),
-        source: trusted ? ('category' as const) : ('global' as const),
+        applied_multiple: round4(Math.min(globalMedian, MULTIPLE_CAP)),
+        source: 'global' as const,
+        blend_weight: null,
       };
     })
     .sort((a, b) => b.sample - a.sample || (a.category < b.category ? -1 : 1));
@@ -273,12 +311,12 @@ export function calibrate(snapshot: Snapshot): Calibration {
 }
 
 /** The multiple one protocol is priced at, and where that multiple came from. */
-function multipleFor(p: SnapshotProtocol, calib: Calibration): { multiple: number; source: 'category' | 'global'; sample: number } {
+function multipleFor(p: SnapshotProtocol, calib: Calibration): { multiple: number; source: 'category' | 'blended' | 'global'; weight: number | null; sample: number } {
   const comp = p.category === null ? undefined : calib.byCategory.get(p.category);
-  if (comp !== undefined && comp.source === 'category') {
-    return { multiple: comp.applied_multiple, source: 'category', sample: comp.sample };
+  if (comp !== undefined && comp.source !== 'global') {
+    return { multiple: comp.applied_multiple, source: comp.source, weight: comp.blend_weight, sample: comp.sample };
   }
-  return { multiple: Math.min(calib.global_median, MULTIPLE_CAP), source: 'global', sample: comp?.sample ?? 0 };
+  return { multiple: Math.min(calib.global_median, MULTIPLE_CAP), source: 'global', weight: null, sample: comp?.sample ?? 0 };
 }
 
 /** One protocol's implied launch value and every factor that produced it. */
@@ -286,8 +324,8 @@ export function impliedValue(
   p: SnapshotProtocol,
   calib: Calibration,
   asOf: string,
-): { implied: number; baseMultiple: number; source: 'category' | 'global'; sample: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
-  const { multiple, source, sample } = multipleFor(p, calib);
+): { implied: number; baseMultiple: number; source: 'category' | 'blended' | 'global'; weight: number | null; sample: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
+  const { multiple, source, weight, sample } = multipleFor(p, calib);
   const age = ageDays(asOf, p.listed_at);
   const rawGrowth = p.change_7d ?? 0;
   const growthPct = Math.min(GROWTH_CAP, Math.max(GROWTH_FLOOR, rawGrowth));
@@ -296,7 +334,7 @@ export function impliedValue(
   const maturityMult = MATURITY_FLOOR + (Math.min(Math.max(ageForModel, 0), MATURITY_DAYS) / MATURITY_DAYS) * MATURITY_RANGE;
   const chainMult = 1 + CHAIN_BONUS * Math.min(Math.max(p.chains.length - 1, 0), CHAIN_BONUS_STEPS);
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthMult * maturityMult * chainMult));
-  return { implied, baseMultiple: multiple, source, sample, growthPct, growthMult, maturityMult, chainMult, age };
+  return { implied, baseMultiple: multiple, source, weight, sample, growthPct, growthMult, maturityMult, chainMult, age };
 }
 
 /** A step as one string: the action, then its cost and its time, kept inside the gate's 20..600 characters. */
@@ -442,6 +480,7 @@ export function buildBoard(snapshot: Snapshot, calib: Calibration = calibrate(sn
     model: {
       base_multiple: s.v.baseMultiple,
       multiple_source: s.v.source,
+      blend_weight: s.v.weight,
       category_sample: s.v.sample,
       growth_pct: s.v.growthPct,
       growth_multiplier: round4(s.v.growthMult),
@@ -483,6 +522,7 @@ function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     implied_value_usd: row.implied_value_usd,
     base_multiple: row.model.base_multiple,
     multiple_source: row.model.multiple_source,
+    blend_weight: row.model.blend_weight,
     category_sample: row.model.category_sample,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
